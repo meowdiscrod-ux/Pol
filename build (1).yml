@@ -1,0 +1,368 @@
+name: build
+
+on:
+  push:
+    branches: ['**']
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: build-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  JAVA_VERSION: '21'
+  GRADLE_VERSION: '9.2.0'
+  GRADLE_OPTS: >-
+    -Dorg.gradle.daemon=false
+    -Dorg.gradle.internal.http.connectionTimeout=120000
+    -Dorg.gradle.internal.http.socketTimeout=120000
+    -Dorg.gradle.internal.repository.max.retries=6
+    -Dorg.gradle.internal.repository.initial.backoff=1000
+    -Dorg.gradle.console=plain
+
+jobs:
+  # ------------------------------------------------------------------ C++ GUI library (one per platform)
+  natives:
+    name: Native GUI (${{ matrix.id }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { id: android-arm64,   kind: android, abi: arm64-v8a,   lib: libmeowgui.so }
+          - { id: android-arm,     kind: android, abi: armeabi-v7a, lib: libmeowgui.so }
+          - { id: android-x86_64,  kind: android, abi: x86_64,      lib: libmeowgui.so }
+          - { id: linux-x86_64,    kind: linux,   abi: '',          lib: libmeowgui.so }
+          - { id: windows-x86_64,  kind: windows, abi: '',          lib: meowgui.dll }
+    steps:
+      - uses: actions/checkout@v5
+        with: { fetch-depth: 1 }
+
+      - name: Unzip and find project folder
+        id: loc
+        shell: bash
+        run: |
+          set -euo pipefail
+          zips=()
+          while IFS= read -r z; do
+            if unzip -Z1 "$z" | grep -E '(^|/)settings\.gradle$' >/dev/null; then zips+=("$z"); fi
+          done < <(find . -maxdepth 2 -iname '*.zip' -not -path './.git/*')
+          if [ "${#zips[@]}" -gt 1 ]; then echo "::error::More than one project zip, keep only the newest: ${zips[*]}"; exit 1; fi
+          root=.
+          if [ "${#zips[@]}" -eq 1 ]; then
+            echo "Unzipping ${zips[0]}"
+            rm -rf _project && mkdir _project
+            unzip -q -o "${zips[0]}" -d _project
+            root=_project
+          fi
+          settings=$(find "$root" -maxdepth 4 -name settings.gradle -not -path './.git/*' | head -n1)
+          [ -n "$settings" ] || { echo "::error::No settings.gradle found. Upload the project zip."; exit 1; }
+          dir=$(dirname "$settings")
+          echo "Project folder: $dir"
+          echo "dir=$dir" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-java@v5
+        with: { distribution: temurin, java-version: '21' }
+
+      - name: Install ninja
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+
+      - name: Install mingw (Windows build)
+        if: matrix.kind == 'windows'
+        run: sudo apt-get update && sudo apt-get install -y g++-mingw-w64-x86-64-posix
+
+      - name: Build library
+        shell: bash
+        working-directory: ${{ steps.loc.outputs.dir }}
+        run: |
+          set -euo pipefail
+          [ -f native/CMakeLists.txt ] || { echo "::error::native/CMakeLists.txt missing - upload the native/ folder."; exit 1; }
+          JNI="$JAVA_HOME/include;$JAVA_HOME/include/linux"
+          case "${{ matrix.kind }}" in
+            android)
+              cmake -S native -B out -G Ninja -DCMAKE_BUILD_TYPE=Release \
+                -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_LATEST_HOME/build/cmake/android.toolchain.cmake" \
+                -DANDROID_ABI=${{ matrix.abi }} -DANDROID_PLATFORM=android-24 -DANDROID_STL=c++_static ;;
+            linux)
+              cmake -S native -B out -G Ninja -DCMAKE_BUILD_TYPE=Release -DJNI_INCLUDE_DIRS="$JNI" ;;
+            windows)
+              cmake -S native -B out -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_SYSTEM_NAME=Windows \
+                -DCMAKE_CXX_COMPILER=x86_64-w64-mingw32-g++-posix -DCMAKE_SHARED_LIBRARY_PREFIX="" -DJNI_INCLUDE_DIRS="$JNI" ;;
+          esac
+          cmake --build out --config Release
+          ls -la out
+          mkdir -p dist/${{ matrix.id }}
+          # Accept either the expected name or CMake/MinGW's lib-prefixed DLL.
+          candidate=$(find out -maxdepth 3 -type f \
+            \( -name "${{ matrix.lib }}" -o -name "lib${{ matrix.lib }}" \) | head -n1)
+          if [ -z "$candidate" ]; then
+            echo "::error::Could not find ${{ matrix.lib }} or lib${{ matrix.lib }}"
+            find out -maxdepth 3 -type f -print
+            exit 1
+          fi
+          cp "$candidate" "dist/${{ matrix.id }}/${{ matrix.lib }}"
+          file "dist/${{ matrix.id }}/${{ matrix.lib }}" || true
+
+      # Linux job also renders the GUI to PNG with the desktop preview so you can see the result without Minecraft
+      - name: Render GUI preview (Linux only)
+        if: matrix.kind == 'linux'
+        shell: bash
+        working-directory: ${{ steps.loc.outputs.dir }}
+        run: |
+          set -euo pipefail
+          g++ -std=c++17 -O2 -pthread -Inative/third_party native/test/preview.cpp -o preview
+          mkdir -p preview_out
+          ./preview src/main/resources/assets/meow/fonts/Inter.ttf preview_out 1080 579
+          ./preview src/main/resources/assets/meow/fonts/Inter.ttf preview_out_phone 2400 1080 || true
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: native-${{ matrix.id }}
+          path: ${{ steps.loc.outputs.dir }}/dist/${{ matrix.id }}/${{ matrix.lib }}
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v5
+        if: matrix.kind == 'linux'
+        with:
+          name: gui-preview
+          path: |
+            ${{ steps.loc.outputs.dir }}/preview_out/*.png
+            ${{ steps.loc.outputs.dir }}/preview_out_phone/*.png
+          if-no-files-found: ignore
+
+  # ------------------------------------------------------------------ the jar
+  build:
+    name: Build cubes-without-borders.jar
+    needs: natives
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 1
+          lfs: true
+
+      - name: Unzip and find project folder
+        id: loc
+        shell: bash
+        run: |
+          set -euo pipefail
+          zips=()
+          while IFS= read -r z; do
+            if unzip -Z1 "$z" | grep -E '(^|/)settings\.gradle$' >/dev/null; then zips+=("$z"); fi
+          done < <(find . -maxdepth 2 -iname '*.zip' -not -path './.git/*')
+          if [ "${#zips[@]}" -gt 1 ]; then echo "::error::More than one project zip, keep only the newest: ${zips[*]}"; exit 1; fi
+          root=.
+          if [ "${#zips[@]}" -eq 1 ]; then
+            echo "Unzipping ${zips[0]}"
+            rm -rf _project && mkdir _project
+            unzip -q -o "${zips[0]}" -d _project
+            root=_project
+          fi
+          settings=$(find "$root" -maxdepth 4 -name settings.gradle -not -path './.git/*' | head -n1)
+          [ -n "$settings" ] || { echo "::error::No settings.gradle found. Upload the project zip."; exit 1; }
+          dir=$(dirname "$settings")
+          echo "Project folder: $dir"
+          echo "dir=$dir" >> "$GITHUB_OUTPUT"
+
+      - name: Preflight - required files
+        shell: bash
+        working-directory: ${{ steps.loc.outputs.dir }}
+        run: |
+          set -euo pipefail
+          missing=0
+          for f in build.gradle settings.gradle gradle.properties \
+                   libs/meow-original.jar \
+                   src/main/java/cc/mochi/MeowMenu.java \
+                   src/main/java/cc/mochi/meowgui/MeowGuiScreen.java \
+                   src/main/java/cc/mochi/meowgui/Native.java \
+                   src/main/java/cc/mochi/MeowWebGuard.java \
+                   src/main/java/cc/mochi/MeowStunSlam.java \
+                   src/main/java/cc/mochi/MeowModules.java \
+                   src/main/java/cc/mochi/MeowShieldBreakerModule.java \
+                   src/main/java/cc/mochi/meowgui/mixin/ModuleManagerMixin.java \
+                   libs/orbit-0.2.4.jar \
+                   src/main/java/cc/mochi/meowgui/mixin/TitleScreenMixin.java \
+                   src/main/java/cc/mochi/meowgui/mixin/GameMenuScreenMixin.java \
+                   src/main/resources/meow.mixins.json \
+                   src/main/resources/fabric.mod.json \
+                   src/main/resources/assets/meow/fonts/Inter.ttf \
+                   native/CMakeLists.txt native/src/jni_bridge.cpp native/src/gui.hpp native/src/ui_base.hpp native/src/gfx.hpp; do
+            if [ ! -f "$f" ]; then
+              echo "::error file=$f::Missing required file: $f"
+              missing=1
+            fi
+          done
+          [ "$missing" -eq 0 ] || exit 1
+          size=$(stat -c%s libs/meow-original.jar)
+          [ "$size" -ge 10000 ] || { echo "::error::libs/meow-original.jar is only $size bytes (LFS pointer / bad upload)"; exit 1; }
+          unzip -tq libs/meow-original.jar >/dev/null || { echo "::error::libs/meow-original.jar is corrupt"; exit 1; }
+
+      - name: Download native libraries
+        uses: actions/download-artifact@v5
+        with:
+          pattern: native-*
+          path: natives-dl
+
+      - name: Put natives into the jar resources
+        shell: bash
+        working-directory: ${{ steps.loc.outputs.dir }}
+        run: |
+          set -euo pipefail
+          dl="$GITHUB_WORKSPACE/natives-dl"
+          ls -R "$dl"
+          for d in "$dl"/native-*; do
+            id=$(basename "$d" | sed 's/^native-//')
+            mkdir -p "src/main/resources/natives/$id"
+            cp "$d"/* "src/main/resources/natives/$id/"
+          done
+          find src/main/resources/natives -type f -exec ls -la {} \;
+
+      - name: Preflight - read versions
+        id: ver
+        shell: bash
+        working-directory: ${{ steps.loc.outputs.dir }}
+        run: |
+          set -euo pipefail
+          get() { grep -E "^$1=" gradle.properties | head -n1 | cut -d= -f2- | tr -d '[:space:]'; }
+          echo "mc=$(get minecraft_version)"   >> "$GITHUB_OUTPUT"
+          echo "yarn=$(get yarn_mappings)"     >> "$GITHUB_OUTPUT"
+          echo "loader=$(get loader_version)"  >> "$GITHUB_OUTPUT"
+
+      - name: Preflight - verify Yarn mappings exist
+        shell: bash
+        env:
+          MC: ${{ steps.ver.outputs.mc }}
+          YARN: ${{ steps.ver.outputs.yarn }}
+        run: |
+          set -uo pipefail
+          for i in 1 2 3; do
+            if body=$(curl -fsSL --max-time 30 "https://meta.fabricmc.net/v2/versions/yarn/${MC}"); then
+              if echo "$body" | grep -q "\"version\": *\"${YARN}\""; then echo "Yarn ${YARN} found."; exit 0; fi
+              latest=$(echo "$body" | grep -o '"version": *"[^"]*"' | head -n1 | cut -d'"' -f4)
+              echo "::error file=gradle.properties::yarn_mappings=${YARN} does not exist for ${MC}. Latest is: ${latest:-unknown}."
+              exit 1
+            fi
+            echo "Fabric meta unreachable (attempt $i/3), retrying..."; sleep $((i * 5))
+          done
+          echo "::warning::Could not reach meta.fabricmc.net, skipping the Yarn check."
+
+      - name: Set up Java ${{ env.JAVA_VERSION }}
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+
+      - name: Set up Gradle ${{ env.GRADLE_VERSION }}
+        uses: gradle/actions/setup-gradle@v5
+        with:
+          gradle-version: ${{ env.GRADLE_VERSION }}
+          build-root-directory: ${{ steps.loc.outputs.dir }}
+          cache-read-only: ${{ github.ref != 'refs/heads/main' && github.ref != 'refs/heads/master' }}
+
+      - name: Build jar
+        shell: bash
+        working-directory: ${{ steps.loc.outputs.dir }}
+        run: |
+          set -uo pipefail
+          for attempt in 1 2 3; do
+            echo "::group::Build attempt $attempt/3"
+            if gradle meowJar --no-daemon --stacktrace --warning-mode=summary; then
+              echo "::endgroup::"; echo "Build succeeded on attempt $attempt."; exit 0
+            fi
+            echo "::endgroup::"; echo "::warning::Build attempt $attempt failed."
+            [ "$attempt" -lt 3 ] && { echo "Retrying in $((attempt * 15))s..."; sleep $((attempt * 15)); }
+          done
+          echo "::error::Build failed after 3 attempts. Check the log above."
+          exit 1
+
+      - name: Verify jar
+        shell: bash
+        working-directory: ${{ steps.loc.outputs.dir }}
+        run: |
+          set -euo pipefail
+          jar=build/libs/cubes-without-borders.jar
+          [ -f "$jar" ] || { echo "::error::$jar was not produced"; ls -la build/libs || true; exit 1; }
+          unzip -tq "$jar" >/dev/null || { echo "::error::Output jar is corrupt"; exit 1; }
+          echo "Output size: $(stat -c%s "$jar") bytes"
+          listing=$(unzip -Z1 "$jar")
+          for c in cc/mochi/MeowMenu.class \
+                   cc/mochi/meowgui/MeowGuiScreen.class \
+                   cc/mochi/meowgui/Native.class \
+                   cc/mochi/meowgui/mixin/TitleScreenMixin.class \
+                   cc/mochi/meowgui/mixin/GameMenuScreenMixin.class \
+                   meow.mixins.json \
+                   assets/meow/fonts/Inter.ttf \
+                   natives/android-arm64/libmeowgui.so \
+                   natives/android-arm/libmeowgui.so \
+                   natives/android-x86_64/libmeowgui.so \
+                   natives/linux-x86_64/libmeowgui.so \
+                   natives/windows-x86_64/meowgui.dll \
+                   cc/mochi/FriendManager.class \
+                   cc/mochi/MeowWebGuard.class \
+                   cc/mochi/MeowStunSlam.class \
+                   cc/mochi/MeowModules.class \
+                   cc/mochi/MeowShieldBreakerModule.class \
+                   cc/mochi/MeowAutoClickerModule.class \
+                   cc/mochi/meowgui/mixin/ModuleManagerMixin.class; do
+            echo "$listing" | grep -qx "$c" || { echo "::error::Missing $c in output jar"; exit 1; }
+          done
+          # the old Java GUI must be gone
+          if echo "$listing" | grep -qE 'cc/mochi/meowgui/(Gfx|ThemeBridge|KeyNames)\.class'; then echo "::error::Old Java GUI classes are still in the jar"; exit 1; fi
+          orig_count=$(unzip -Z1 libs/meow-original.jar | grep -c '\.class$' || true)
+          out_count=$(echo "$listing" | grep -c '\.class$' || true)
+          echo "Classes: original=$orig_count output=$out_count"
+          [ "$out_count" -ge "$((orig_count - 1))" ] || { echo "::error::Output has fewer classes than the original jar"; exit 1; }
+          unzip -p "$jar" cc/mochi/AutoMaceModule.class | grep -aq 'MeowWebGuard' || { echo "::error::AutoMaceModule is not patched (web guard)"; exit 1; }
+          unzip -p "$jar" cc/mochi/AutoMaceModule.class | grep -aq 'MeowStunSlam' || { echo "::error::AutoMaceModule is not patched (shield slam)"; exit 1; }
+          unzip -p "$jar" cc/mochi/AutoStunModule.class | grep -aq 'MeowStunSlam' || { echo "::error::AutoStunModule is not patched (stun slam)"; exit 1; }
+          unzip -p "$jar" fabric.mod.json | grep -q 'meow.mixins.json' || { echo "::error::fabric.mod.json does not list meow.mixins.json"; exit 1; }
+          unzip -p "$jar" fabric.mod.json | grep -q 'mochi.mixins.json' || { echo "::error::fabric.mod.json lost mochi.mixins.json"; exit 1; }
+          if echo "$listing" | grep -Eq '^META-INF/.*\.(SF|RSA|DSA)$'; then echo "::error::Stale signature files found in output jar"; exit 1; fi
+          echo "Jar verified OK."
+
+      - name: Upload jar
+        uses: actions/upload-artifact@v5
+        with:
+          name: cubes-without-borders-jar
+          path: ${{ steps.loc.outputs.dir }}/build/libs/cubes-without-borders.jar
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload build reports (on failure)
+        if: failure()
+        uses: actions/upload-artifact@v5
+        with:
+          name: build-reports
+          path: |
+            ${{ steps.loc.outputs.dir }}/build/reports/**
+            ${{ steps.loc.outputs.dir }}/build/tmp/**/*.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+  release:
+    name: Publish release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          name: cubes-without-borders-jar
+          path: dist
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/cubes-without-borders.jar
+          generate_release_notes: true
+          fail_on_unmatched_files: true
